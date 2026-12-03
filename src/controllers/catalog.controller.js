@@ -1,6 +1,35 @@
 import { handleDbError, pool } from '../config/db.js';
+import { invalidatePatterns } from '../config/redis.js';
 
-// Helper local para insertar ítems simples de catálogo (razas o condiciones médicas)
+// Helper interno reutilizado para construir tipos de servicio con precios y restricciones
+const fetchServiceTypesWithMatrix = async () => {
+  const [typesResult, pricesResult, restrictionsResult] = await Promise.all([
+    pool.query('SELECT service_type_id, name, description FROM service_types ORDER BY service_type_id ASC'),
+    pool.query(`
+      SELECT ssp.price_id, ssp.service_type_id, ssp.size_id, ps.name AS size_name, ssp.price
+      FROM service_size_prices ssp
+      JOIN pet_sizes ps ON ssp.size_id = ps.size_id
+      ORDER BY ssp.size_id ASC
+    `),
+    pool.query(`
+      SELECT sr.restriction_id, sr.service_type_id, sr.condition_id,
+             mc.name AS condition_name, sr.reason
+      FROM service_restrictions sr
+      JOIN medical_conditions mc ON sr.condition_id = mc.condition_id
+      ORDER BY mc.name ASC
+    `),
+  ]);
+
+  return typesResult.rows.map((st) => ({
+    ...st,
+    prices: pricesResult.rows.filter((p) => p.service_type_id === st.service_type_id),
+    restrictions: restrictionsResult.rows.filter(
+      (r) => r.service_type_id === st.service_type_id
+    ),
+  }));
+};
+
+// Helper local para insertar ítems simples de catálogo (razas, condiciones o tipos de servicio)
 const insertSimpleCatalog = async (tableName, req, res) => {
   try {
     const { name, description } = req.body;
@@ -10,7 +39,31 @@ const insertSimpleCatalog = async (tableName, req, res) => {
       RETURNING *
     `;
     const { rows } = await pool.query(query, [name, description ?? null]);
+    await invalidatePatterns('catalog:*');
     return res.status(201).json(rows[0]);
+  } catch (error) {
+    return handleDbError(res, error);
+  }
+};
+
+// GET /api/catalogs — Devuelve todos los catálogos maestros y matriz de precios en una sola llamada
+export const getAllCatalogs = async (req, res) => {
+  try {
+    const [roles, sizes, breeds, conditions, service_types] = await Promise.all([
+      pool.query('SELECT role_id, name, description FROM roles ORDER BY role_id ASC'),
+      pool.query('SELECT size_id, name, description FROM pet_sizes ORDER BY size_id ASC'),
+      pool.query('SELECT breed_id, name, description FROM breeds ORDER BY name ASC'),
+      pool.query('SELECT condition_id, name, description FROM medical_conditions ORDER BY name ASC'),
+      fetchServiceTypesWithMatrix(),
+    ]);
+
+    return res.status(200).json({
+      roles: roles.rows,
+      sizes: sizes.rows,
+      breeds: breeds.rows,
+      conditions: conditions.rows,
+      service_types,
+    });
   } catch (error) {
     return handleDbError(res, error);
   }
@@ -74,32 +127,25 @@ export const createMedicalCondition = (req, res) =>
 // GET /api/catalog/service-types — Lista tipos de servicio con sus precios por tamaño y restricciones médicas
 export const getServiceTypes = async (req, res) => {
   try {
-    const [typesResult, pricesResult, restrictionsResult] = await Promise.all([
-      pool.query('SELECT service_type_id, name, description FROM service_types ORDER BY service_type_id ASC'),
-      pool.query(`
-        SELECT ssp.price_id, ssp.service_type_id, ssp.size_id, ps.name AS size_name, ssp.price
-        FROM service_size_prices ssp
-        JOIN pet_sizes ps ON ssp.size_id = ps.size_id
-        ORDER BY ssp.size_id ASC
-      `),
-      pool.query(`
-        SELECT sr.restriction_id, sr.service_type_id, sr.condition_id,
-               mc.name AS condition_name, sr.reason
-        FROM service_restrictions sr
-        JOIN medical_conditions mc ON sr.condition_id = mc.condition_id
-        ORDER BY mc.name ASC
-      `),
-    ]);
-
-    const serviceTypes = typesResult.rows.map((st) => ({
-      ...st,
-      prices: pricesResult.rows.filter((p) => p.service_type_id === st.service_type_id),
-      restrictions: restrictionsResult.rows.filter(
-        (r) => r.service_type_id === st.service_type_id
-      ),
-    }));
-
+    const serviceTypes = await fetchServiceTypesWithMatrix();
     return res.status(200).json(serviceTypes);
+  } catch (error) {
+    return handleDbError(res, error);
+  }
+};
+
+// GET /api/catalog/prices — Lista la matriz de precios por servicio y tamaño
+export const getServicePrices = async (req, res) => {
+  try {
+    const { rows } = await pool.query(`
+      SELECT ssp.price_id, ssp.service_type_id, st.name AS service_name,
+             ssp.size_id, ps.name AS size_name, ssp.price
+      FROM service_size_prices ssp
+      JOIN service_types st ON ssp.service_type_id = st.service_type_id
+      JOIN pet_sizes ps ON ssp.size_id = ps.size_id
+      ORDER BY st.service_type_id ASC, ps.size_id ASC
+    `);
+    return res.status(200).json(rows);
   } catch (error) {
     return handleDbError(res, error);
   }
@@ -124,6 +170,7 @@ export const upsertServicePrice = async (req, res) => {
         'UPDATE service_size_prices SET price = $1 WHERE price_id = $2 RETURNING *',
         [price, existing.rows[0].price_id]
       );
+      await invalidatePatterns('catalog:*');
       return res.status(200).json(rows[0]);
     }
 
@@ -131,6 +178,7 @@ export const upsertServicePrice = async (req, res) => {
       'INSERT INTO service_size_prices (service_type_id, size_id, price) VALUES ($1, $2, $3) RETURNING *',
       [service_type_id, size_id, price]
     );
+    await invalidatePatterns('catalog:*');
     return res.status(201).json(rows[0]);
   } catch (error) {
     return handleDbError(res, error);
@@ -152,6 +200,7 @@ export const createRestriction = async (req, res) => {
         'UPDATE service_restrictions SET reason = $1 WHERE restriction_id = $2 RETURNING *',
         [reason, existing.rows[0].restriction_id]
       );
+      await invalidatePatterns('catalog:*');
       return res.status(200).json(rows[0]);
     }
 
@@ -159,6 +208,7 @@ export const createRestriction = async (req, res) => {
       'INSERT INTO service_restrictions (condition_id, service_type_id, reason) VALUES ($1, $2, $3) RETURNING *',
       [condition_id, service_type_id, reason]
     );
+    await invalidatePatterns('catalog:*');
     return res.status(201).json(rows[0]);
   } catch (error) {
     return handleDbError(res, error);

@@ -1,4 +1,5 @@
 import { handleDbError, pool } from '../config/db.js';
+import { invalidatePatterns } from '../config/redis.js';
 
 const VALID_STATUSES = ['Pending', 'In Progress', 'Completed', 'Paid', 'Cancelled'];
 const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
@@ -140,6 +141,13 @@ export const getAppointmentById = async (req, res) => {
       return res.status(404).json({ message: 'Cita no encontrada' });
     }
 
+    await invalidatePatterns(
+      `appointments:my-agenda:groomer:${rows[0].groomer_id}*`,
+      'appointments:list*',
+      `appointments:detail:p:id=${id}*`,
+      'reports:*'
+    );
+
     return res.status(200).json(rows[0]);
   } catch (error) {
     return handleDbError(res, error);
@@ -272,6 +280,13 @@ export const createAppointment = async (req, res) => {
     }
 
     await client.query('COMMIT');
+
+    await invalidatePatterns(
+      `appointments:my-agenda:groomer:${groomer_id}*`,
+      'appointments:list*',
+      'reports:*'
+    );
+
     return res.status(201).json({
       ...createdService,
       details,
@@ -301,6 +316,13 @@ export const updateAppointmentStatusByAdmin = async (req, res) => {
     if (rows.length === 0) {
       return res.status(404).json({ message: 'Cita no encontrada' });
     }
+
+    await invalidatePatterns(
+      `appointments:my-agenda:groomer:${rows[0].groomer_id}*`,
+      'appointments:list*',
+      `appointments:detail:p:id=${id}*`,
+      'reports:*'
+    );
 
     return res.status(200).json(rows[0]);
   } catch (error) {
@@ -413,6 +435,14 @@ export const updateAppointmentStatusByGroomer = async (req, res) => {
       [nextStatus, id]
     );
 
+    // Invalida agenda del peluquero, agenda global, detalle y reportes de caja
+    await invalidatePatterns(
+      `appointments:my-agenda:groomer:${req.user.groomer_id}*`,
+      'appointments:list*',
+      `appointments:detail:p:id=${id}*`,
+      'reports:*'
+    );
+
     return res.status(200).json(rows[0]);
   } catch (error) {
     return handleDbError(res, error);
@@ -454,6 +484,13 @@ export const updateGroomerNotes = async (req, res) => {
        WHERE service_id = $2
        RETURNING service_id, datetime, status, observations`,
       [observations, id]
+    );
+
+    await invalidatePatterns(
+      `appointments:my-agenda:groomer:${req.user.groomer_id}*`,
+      'appointments:list*',
+      `appointments:detail:p:id=${id}*`,
+      'reports:*'
     );
 
     return res.status(200).json(rows[0]);

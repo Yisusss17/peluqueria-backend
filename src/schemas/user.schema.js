@@ -25,3 +25,19 @@ export const updateUserStatusSchema = z.object({
     error: 'El estado debe ser Active o Inactive',
   }),
 });
+
+// Esquema para actualizar datos de perfil de un usuario (PUT / PATCH)
+export const updateUserSchema = z
+  .object({
+    identification: z.string().trim().min(5).max(15).optional(),
+    first_name: z.string().trim().min(2).max(100).optional(),
+    last_name: z.string().trim().min(2).max(100).optional(),
+    email: z.string().trim().email('Formato de correo inválido').max(100).optional(),
+    status: z.enum(['Active', 'Inactive']).optional(),
+    specialty: z.string().trim().max(100).optional().nullable(),
+    shift: z.enum(['Morning', 'Afternoon', 'Full']).optional(),
+    contact_phone: z.string().trim().max(20).optional().nullable(),
+  })
+  .refine((data) => Object.keys(data).length > 0, {
+    message: 'Debes enviar al menos un campo para actualizar.',
+  });
