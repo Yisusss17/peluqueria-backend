@@ -1,4 +1,5 @@
 import { handleDbError, pool } from '../config/db.js';
+import { invalidatePatterns } from '../config/redis.js';
 
 // Helper local para sincronizar las condiciones médicas de una mascota (tabla pet_conditions)
 const syncPetConditions = async (client, petId, conditionIds) => {
@@ -158,6 +159,7 @@ export const createPet = async (req, res) => {
     }
 
     await client.query('COMMIT');
+    await invalidatePatterns('pets:*', 'clients:*', 'appointments:*', 'reports:*');
     return res.status(201).json({
       ...newPet,
       condition_ids: condition_ids ? [...new Set(condition_ids)] : [],
@@ -225,6 +227,7 @@ export const updatePet = async (req, res) => {
     }
 
     await client.query('COMMIT');
+    await invalidatePatterns('pets:*', 'clients:*', 'appointments:*', 'reports:*');
     return res.status(200).json(rows[0]);
   } catch (error) {
     await client.query('ROLLBACK');

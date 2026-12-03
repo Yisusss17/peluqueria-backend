@@ -1,4 +1,5 @@
 import { handleDbError, pool } from '../config/db.js';
+import { invalidatePatterns } from '../config/redis.js';
 
 // GET /api/clients — Lista clientes con búsqueda opcional (?search=) y cantidad de mascotas
 export const getClients = async (req, res) => {
@@ -90,6 +91,8 @@ export const createClient = async (req, res) => {
       address || null,
     ]);
 
+    await invalidatePatterns('clients:*', 'pets:*', 'appointments:*', 'reports:*');
+
     return res.status(201).json(rows[0]);
   } catch (error) {
     return handleDbError(res, error);
@@ -126,6 +129,8 @@ export const updateClient = async (req, res) => {
     if (rows.length === 0) {
       return res.status(404).json({ message: 'Cliente no encontrado' });
     }
+
+    await invalidatePatterns('clients:*', 'pets:*', 'appointments:*', 'reports:*');
 
     return res.status(200).json(rows[0]);
   } catch (error) {

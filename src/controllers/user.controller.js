@@ -1,5 +1,20 @@
 import bcrypt from 'bcrypt';
 import { handleDbError, pool } from '../config/db.js';
+import { invalidatePatterns, updateCacheKey } from '../config/redis.js';
+
+// Consulta el perfil en el mismo formato exacto que GET /api/auth/me para sincronizar Write-Through
+const fetchUserProfileForCache = async (dbClient, userId) => {
+  const { rows } = await dbClient.query(
+    `SELECT u.user_id, u.identification, u.first_name, u.last_name, u.email, u.status,
+            r.name AS role, g.groomer_id, g.groomer_code, g.specialty, g.shift
+     FROM users u
+     JOIN roles r ON u.role_id = r.role_id
+     LEFT JOIN groomers g ON u.user_id = g.user_id
+     WHERE u.user_id = $1`,
+    [userId]
+  );
+  return rows[0] || null;
+};
 
 // GET /api/users — Lista todos los usuarios del sistema con su rol y perfil de peluquero (sin contraseñas)
 export const getUsers = async (req, res) => {
@@ -116,6 +131,9 @@ export const createUser = async (req, res) => {
 
     await client.query('COMMIT');
 
+    // Invalidamos las listas de usuarios y peluqueros cacheadas
+    await invalidatePatterns('users:*');
+
     return res.status(201).json({
       ...newUser,
       role_name: roleName,
@@ -129,7 +147,99 @@ export const createUser = async (req, res) => {
   }
 };
 
-// PATCH /api/users/:id/status — Activa o desactiva la cuenta de un usuario
+// PUT / PATCH /api/users/:id — Actualiza perfil de usuario y sincroniza caché (Write-Through en auth:me:<user_id>)
+export const updateUser = async (req, res) => {
+  const client = await pool.connect();
+
+  try {
+    const { id } = req.params;
+    const {
+      identification,
+      first_name,
+      last_name,
+      email,
+      status,
+      specialty,
+      shift,
+      contact_phone,
+    } = req.body;
+
+    await client.query('BEGIN');
+
+    const userFields = { identification, first_name, last_name, email, status };
+    const setClauses = [];
+    const params = [];
+
+    for (const [column, value] of Object.entries(userFields)) {
+      if (value !== undefined) {
+        params.push(value);
+        setClauses.push(`${column} = $${params.length}`);
+      }
+    }
+
+    if (setClauses.length > 0) {
+      params.push(id);
+      const userUpdate = await client.query(
+        `UPDATE users
+         SET ${setClauses.join(', ')}, updated_at = NOW()
+         WHERE user_id = $${params.length}
+         RETURNING user_id`,
+        params
+      );
+
+      if (userUpdate.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ message: 'Usuario no encontrado' });
+      }
+    } else {
+      const exists = await client.query('SELECT user_id FROM users WHERE user_id = $1', [id]);
+      if (exists.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ message: 'Usuario no encontrado' });
+      }
+    }
+
+    // Si se enviaron campos operativos de peluquero, actualizar tabla groomers si aplica
+    const groomerFields = { specialty, shift, contact_phone };
+    const groomerClauses = [];
+    const groomerParams = [];
+
+    for (const [column, value] of Object.entries(groomerFields)) {
+      if (value !== undefined) {
+        groomerParams.push(value);
+        groomerClauses.push(`${column} = $${groomerParams.length}`);
+      }
+    }
+
+    if (groomerClauses.length > 0) {
+      groomerParams.push(id);
+      await client.query(
+        `UPDATE groomers
+         SET ${groomerClauses.join(', ')}
+         WHERE user_id = $${groomerParams.length}`,
+        groomerParams
+      );
+    }
+
+    const updatedProfile = await fetchUserProfileForCache(client, id);
+    await client.query('COMMIT');
+
+    // Write-Through: actualiza inmediatamente auth:me:<user_id> e invalida listas y citas afectadas
+    await Promise.all([
+      updateCacheKey(`auth:me:${id}`, updatedProfile, 60),
+      invalidatePatterns('users:*', 'appointments:*'),
+    ]);
+
+    return res.status(200).json(updatedProfile);
+  } catch (error) {
+    await client.query('ROLLBACK');
+    return handleDbError(res, error);
+  } finally {
+    client.release();
+  }
+};
+
+// PATCH /api/users/:id/status — Activa o desactiva la cuenta de un usuario y sincroniza caché
 export const updateUserStatus = async (req, res) => {
   try {
     const { id } = req.params;
@@ -146,6 +256,12 @@ export const updateUserStatus = async (req, res) => {
     if (rows.length === 0) {
       return res.status(404).json({ message: 'Usuario no encontrado' });
     }
+
+    const updatedProfile = await fetchUserProfileForCache(pool, id);
+    await Promise.all([
+      updateCacheKey(`auth:me:${id}`, updatedProfile, 60),
+      invalidatePatterns('users:*'),
+    ]);
 
     return res.status(200).json(rows[0]);
   } catch (error) {
